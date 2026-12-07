@@ -7,7 +7,7 @@ use auth_vectors::scheme::{Eth, Keycard, Lez, Logos, Peer};
 use membership_allocation_action::{
     self as action, commitment_refusal, Grant, ACTION_KIND, AUTH_DOMAIN, CODEC, COMMITMENT_LEN,
 };
-use paymaster_service::{Configured, Denial, Engine, ExecError, ServeState, Service};
+use paymaster_service::{Configured, Denial, Engine, ExecError, ServeState, Service, Spend};
 use paymaster_wire::canonical_account;
 use serde_json::{json, Value};
 
@@ -178,6 +178,13 @@ impl Service for Membership {
 
     fn scope<'a>(&self, job: &'a Job) -> &'a str {
         &job.registry
+    }
+
+    fn spend(&self, _cfg: &ServerCfg, reg: &Registration, _job: &Job) -> Spend {
+        Spend {
+            uses: 1,
+            tie: Some(hex::encode(reg.commitment)),
+        }
     }
 
     fn settled(&self, _cfg: &ServerCfg, reg: &Registration, job: &Job) -> Option<Grant> {
@@ -868,6 +875,121 @@ mod tests {
         assert!(!nullifiers::load_nullifiers(&store).unwrap().contains(&nul));
         let resp = handle(&e, &vector_request("r7").encode(), Some("peer"));
         assert_eq!(failure_text(&resp), refused);
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    fn other_commitment() -> [u8; COMMITMENT_LEN] {
+        let mut idc = [0xcd; COMMITMENT_LEN];
+        idc[COMMITMENT_LEN - 1] = 0x0b;
+        idc
+    }
+
+    #[test]
+    fn a_repeat_request_for_the_same_commitment_answers_with_the_settled_membership() {
+        let store = tmp("repeat-settled");
+        let e = fresh();
+        let settled_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_settled = std::sync::Arc::clone(&settled_now);
+        lp::fake::install(Box::new(move |_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "ab" })),
+            "register_member" => Err(lez_call_error("timeout", REGISTER_TIMED_OUT)),
+            "get_membership" => {
+                if is_settled.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(json!({ "registered": true, "state": "active", "leaf_index": 9 }))
+                } else {
+                    Ok(json!({ "registered": false }))
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let first = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        assert_eq!(first.status, Status::Unconfirmed);
+
+        // Before the tx lands on chain, a repeat for the same commitment stays refused.
+        let still_missing = handle(&e, &vector_request("r2").encode(), Some("peer"));
+        assert_eq!(still_missing.status, Status::Refused);
+        assert_eq!(still_missing.code.as_deref(), Some("credential_used"));
+
+        // Once the tx lands on chain, a repeat for the same commitment returns Granted.
+        settled_now.store(true, std::sync::atomic::Ordering::SeqCst);
+        let repeat = handle(&e, &vector_request("r3").encode(), Some("peer"));
+        let g = granted(&repeat);
+        assert_eq!(g.leaf_index, 9);
+        assert_eq!(g.registry, acct(0xd));
+
+        // A repeat with a DIFFERENT commitment is refused naming the tied commitment
+        // without touching the registry.
+        let mut different = vector_request("r4");
+        different.action = action::encode(&other_commitment(), None);
+        let calls_before = lp::fake::methods().len();
+        let mismatched = handle(&e, &different.encode(), Some("peer"));
+        assert_eq!(mismatched.status, Status::Refused);
+        assert_eq!(mismatched.code.as_deref(), Some("credential_used"));
+        let why = failure_text(&mismatched);
+        assert!(
+            why.contains(&hex::encode(commitment())),
+            "refusal should name the tied commitment: {why}"
+        );
+        let calls_after = lp::fake::methods();
+        assert!(
+            !calls_after[calls_before..]
+                .iter()
+                .any(|m| m == "get_membership" || m == "register_member"),
+            "mismatched commitment must not query or register: {:?}",
+            &calls_after[calls_before..]
+        );
+
+        // Only the very first attempt ever called register_member.
+        let registers = calls_after
+            .iter()
+            .filter(|m| *m == "register_member")
+            .count();
+        assert_eq!(registers, 1);
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_legacy_untied_nullifier_still_answers_settled_for_the_registered_commitment() {
+        let store = tmp("legacy-untied");
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "99");
+        std::fs::write(&store, format!("{nul}\n")).unwrap();
+        let e = fresh();
+        let wanted = hex::encode(commitment());
+        lp::fake::install(Box::new(move |_, method, args| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "99" })),
+            "get_membership" => {
+                if args[1].as_str() == Some(wanted.as_str()) {
+                    Ok(json!({ "registered": true, "state": "active", "leaf_index": 12 }))
+                } else {
+                    Ok(json!({ "registered": false }))
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let same = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        assert_eq!(granted(&same).leaf_index, 12);
+
+        let mut different = vector_request("r2");
+        different.action = action::encode(&other_commitment(), None);
+        let other = handle(&e, &different.encode(), Some("peer"));
+        assert_eq!(other.status, Status::Refused);
+        assert_eq!(other.code.as_deref(), Some("credential_used"));
 
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);

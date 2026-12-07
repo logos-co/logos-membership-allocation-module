@@ -29,7 +29,7 @@ pub trait MembershipAllocationModule: Send + 'static {
     /// the outbound peer count then, and one placed with none is re-placed
     /// once outbound peers appear. confirmBudgetSec (default 150) is how long
     /// a submitted registration may take to show on chain before the request
-    /// is answered unconfirmed; the client waits 190 s for the whole
+    /// is answered unconfirmed; the client waits 350 s for the whole
     /// exchange, so a much larger budget outlives it.
     fn serve(&mut self, args_json: String) -> String;
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}

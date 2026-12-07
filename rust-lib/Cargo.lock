@@ -241,7 +241,7 @@ dependencies = [
 [[package]]
 name = "auth_vector"
 version = "0.3.1"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "hex",
  "serde",
@@ -252,7 +252,7 @@ dependencies = [
 [[package]]
 name = "auth_vectors"
 version = "0.2.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "auth_vector",
  "base58",
@@ -981,7 +981,7 @@ dependencies = [
 [[package]]
 name = "keycard_attest"
 version = "0.2.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "k256",
  "sha2",
@@ -1116,14 +1116,14 @@ dependencies = [
 [[package]]
 name = "membership_allocation_action"
 version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "membership_allocation_module"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "auth_vector",
  "auth_vectors",
@@ -1251,7 +1251,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 [[package]]
 name = "paymaster_lp"
 version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "base64",
  "serde_json",
@@ -1260,7 +1260,7 @@ dependencies = [
 [[package]]
 name = "paymaster_service"
 version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "auth_vector",
  "hex",
@@ -1272,7 +1272,7 @@ dependencies = [
 [[package]]
 name = "paymaster_wire"
 version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "base58",
  "base64",
@@ -1314,7 +1314,7 @@ dependencies = [
 [[package]]
 name = "pow-claim"
 version = "0.2.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "ark-ff",
  "auth_vector",
@@ -1988,7 +1988,7 @@ dependencies = [
 [[package]]
 name = "zksign_light"
 version = "0.2.0"
-source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=a91fb8af6bcaf1030672a2476600fca95c97bb39#a91fb8af6bcaf1030672a2476600fca95c97bb39"
+source = "git+https://github.com/logos-co/logos-membership-allocation-crates?rev=d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde#d1dfaa0a4bf5edeca75ede8886c6b5b105dd2dde"
 dependencies = [
  "ark-ff",
  "auth_vector",
