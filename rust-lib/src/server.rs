@@ -19,6 +19,8 @@ const REGISTER_TIMEOUT_MS: i32 = 190_000;
 const CONFIRM_POLL_S: u64 = 2;
 const GET_MEMBERSHIP_TIMEOUT_MS: i32 = 30_000;
 const DEFAULT_MAX_RATE: u64 = 100;
+const SEQUENCER_AMBIGUOUS_CALL_S: u64 = 15;
+const SEQUENCER_RETRY_BACKOFFS_S: [u64; 2] = [3, 6];
 
 #[derive(Debug)]
 struct RegistryCfg {
@@ -248,6 +250,23 @@ fn refusal(reply: &Value) -> Option<&str> {
     reply.get("error").and_then(Value::as_str)
 }
 
+fn is_sequencer_send_error(why: &str) -> bool {
+    why.starts_with("send_failed: sequencer:")
+}
+
+fn is_always_ambiguous_send(reply: &Value, why: &str) -> bool {
+    reply.get("unconfirmed").and_then(Value::as_bool) == Some(true)
+        || why == "send_failed: no tx_hash in the send reply"
+}
+
+fn poll_timeout_ms(deadline: u64, first_poll: bool) -> i32 {
+    let remaining_s = deadline.saturating_sub(lp::now_s());
+    let floor_ms = if first_poll { 5_000 } else { 1_000 };
+    i32::try_from(remaining_s.saturating_mul(1_000))
+        .unwrap_or(GET_MEMBERSHIP_TIMEOUT_MS)
+        .clamp(floor_ms, GET_MEMBERSHIP_TIMEOUT_MS)
+}
+
 fn confirmed_leaf(reply: &Value) -> Option<u64> {
     if reply.get("registered").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -267,22 +286,115 @@ fn register(
     rate: u64,
     confirm_budget_s: u64,
 ) -> Result<Grant, ExecError> {
+    let start = lp::now_s();
+    let deadline = start.saturating_add(confirm_budget_s);
     let idc_hex = hex::encode(id_commitment);
-    let reply = lp::call_module_json_classified(
-        REGISTRY_MODULE,
-        "register_member",
-        &json!([registry, REGISTRY_MODULE_PAYER, idc_hex, rate]),
-        REGISTER_TIMEOUT_MS,
-    )
-    .map_err(|e| match e {
-        lp::CallError::Failed(m) => ExecError::NotSubmitted(m),
-        lp::CallError::Unanswered(m) => ExecError::Unconfirmed(format!("{m}; it may still land")),
-    })?;
-    if let Some(why) = refusal(&reply) {
-        return Err(ExecError::NotSubmitted(format!(
-            "register_member refused: {why}"
-        )));
-    }
+
+    let mut attempt = 0usize;
+    let (reply, ambiguous_refusal) = loop {
+        let call_start = lp::now_s();
+        let reply = lp::call_module_json_classified(
+            REGISTRY_MODULE,
+            "register_member",
+            &json!([registry, REGISTRY_MODULE_PAYER, idc_hex, rate]),
+            REGISTER_TIMEOUT_MS,
+        )
+        .map_err(|e| match e {
+            lp::CallError::Failed(m) => ExecError::NotSubmitted(m),
+            lp::CallError::Unanswered(m) => {
+                ExecError::Unconfirmed(format!("{m}; it may still land"))
+            }
+        })?;
+        let call_elapsed = lp::now_s().saturating_sub(call_start);
+
+        let Some(why) = refusal(&reply).map(str::to_owned) else {
+            break (reply, None);
+        };
+        if is_always_ambiguous_send(&reply, &why) {
+            eprintln!(
+                "allocator: register_member returned an ambiguous send error ({why}); \
+                 polling {registry} for {idc_hex} up to {confirm_budget_s}s"
+            );
+            break (reply, Some(why));
+        }
+        if !is_sequencer_send_error(&why) {
+            return Err(ExecError::NotSubmitted(format!(
+                "register_member refused: {why}"
+            )));
+        }
+
+        if call_elapsed >= SEQUENCER_AMBIGUOUS_CALL_S {
+            eprintln!(
+                "allocator: register_member hit sequencer error after {call_elapsed}s ({why}); \
+                 polling {registry} for {idc_hex} up to {confirm_budget_s}s"
+            );
+            break (reply, Some(why));
+        }
+
+        let check_chain = || {
+            lp::call_module_json(
+                REGISTRY_MODULE,
+                "get_membership",
+                &json!([registry, idc_hex]),
+                poll_timeout_ms(deadline, true),
+            )
+        };
+        if let Some(&backoff_s) = SEQUENCER_RETRY_BACKOFFS_S.get(attempt) {
+            let left = deadline.saturating_sub(lp::now_s());
+            if left > 0 {
+                let wait_s = backoff_s.min(left);
+                eprintln!(
+                    "allocator: register_member rejected by sequencer ({why}); \
+                     retrying {registry}/{idc_hex} in {wait_s}s (attempt {}/{})",
+                    attempt + 2,
+                    SEQUENCER_RETRY_BACKOFFS_S.len() + 1,
+                );
+                lp::sleep_s(wait_s);
+                match check_chain() {
+                    Ok(m) => {
+                        if let Some(leaf_index) = confirmed_leaf(&m) {
+                            return Ok(Grant {
+                                leaf_index,
+                                tx_hash: String::new(),
+                                registry: registry.to_string(),
+                            });
+                        }
+                        if m.get("registered").and_then(Value::as_bool) == Some(false) {
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "allocator: get_membership unreadable after sequencer error ({why}); \
+                             polling {registry} for {idc_hex} up to {confirm_budget_s}s"
+                        );
+                        break (reply, Some(why));
+                    }
+                }
+            }
+        }
+
+        if let Ok(m) = check_chain() {
+            if let Some(leaf_index) = confirmed_leaf(&m) {
+                return Ok(Grant {
+                    leaf_index,
+                    tx_hash: String::new(),
+                    registry: registry.to_string(),
+                });
+            }
+            if m.get("registered").and_then(Value::as_bool) == Some(false) {
+                return Err(ExecError::NotSubmitted(format!(
+                    "register_member refused: {why}"
+                )));
+            }
+        }
+        eprintln!(
+            "allocator: could not confirm absence after sequencer error ({why}); \
+             polling {registry} for {idc_hex} up to {confirm_budget_s}s"
+        );
+        break (reply, Some(why));
+    };
     if reply.get("already_registered").and_then(Value::as_bool) == Some(true) {
         let m = lp::call_module_json(
             REGISTRY_MODULE,
@@ -313,13 +425,15 @@ fn register(
         }
     }
 
-    let deadline = lp::now_s() + confirm_budget_s;
+    let mut first_poll = true;
     loop {
+        let timeout_ms = poll_timeout_ms(deadline, first_poll);
+        first_poll = false;
         if let Ok(m) = lp::call_module_json(
             REGISTRY_MODULE,
             "get_membership",
             &json!([registry, idc_hex]),
-            GET_MEMBERSHIP_TIMEOUT_MS,
+            timeout_ms,
         ) {
             if let Some(leaf_index) = confirmed_leaf(&m) {
                 return Ok(Grant {
@@ -329,13 +443,19 @@ fn register(
                 });
             }
         }
-        if lp::now_s() >= deadline {
-            return Err(ExecError::Unconfirmed(format!(
-                "registration submitted (tx {}) but not on chain within {confirm_budget_s}s; it may still land",
-                hex::encode(&tx_hash_bytes)
-            )));
+        let left = deadline.saturating_sub(lp::now_s());
+        if left == 0 {
+            return Err(ExecError::Unconfirmed(match &ambiguous_refusal {
+                Some(why) => format!(
+                    "register_member send unconfirmed ({why}) and not on chain within {confirm_budget_s}s; it may still land"
+                ),
+                None => format!(
+                    "registration submitted (tx {}) but not on chain within {confirm_budget_s}s; it may still land",
+                    hex::encode(&tx_hash_bytes)
+                ),
+            }));
         }
-        lp::sleep_s(CONFIRM_POLL_S);
+        lp::sleep_s(CONFIRM_POLL_S.min(left));
     }
 }
 
@@ -990,6 +1110,229 @@ mod tests {
         let other = handle(&e, &different.encode(), Some("peer"));
         assert_eq!(other.status, Status::Refused);
         assert_eq!(other.code.as_deref(), Some("credential_used"));
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_slow_sequencer_send_timeout_keeps_the_reservation_and_answers_unconfirmed() {
+        let store = tmp("sequencer-send-unconfirmed");
+        let e = fresh();
+        lp::fake::install(Box::new(|_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "71" })),
+            "register_member" => {
+                lp::fake::advance(60);
+                Ok(json!({
+                    "error": "send_failed: sequencer: the transaction was not accepted"
+                }))
+            }
+            "get_membership" => Ok(json!({ "registered": false })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let args = json!({
+            "config": acct(0xd),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "confirmBudgetSec": 70,
+            "authVerifiers": { "t": { "module": "verifier_module" } },
+        })
+        .to_string();
+        assert_eq!(
+            serve_on(&e, &args).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        assert_eq!(resp.status, Status::Unconfirmed);
+        let why = failure_text(&resp);
+        assert!(why.contains("send_failed: sequencer:"), "{why}");
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "71");
+        assert!(
+            nullifiers::load_nullifiers(&store).unwrap().contains(&nul),
+            "a 60s sequencer timeout must keep the nullifier reserved"
+        );
+
+        let mut different = vector_request("r2");
+        different.action = action::encode(&other_commitment(), None);
+        let refused = handle(&e, &different.encode(), Some("peer"));
+        assert_eq!(refused.status, Status::Refused);
+        assert_eq!(refused.code.as_deref(), Some("credential_used"));
+        assert!(failure_text(&refused).contains(&hex::encode(commitment())));
+        let registers = lp::fake::methods()
+            .into_iter()
+            .filter(|m| m == "register_member")
+            .count();
+        assert_eq!(registers, 1, "slow timeout must not double-submit");
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_slow_sequencer_send_timeout_that_lands_within_budget_answers_granted() {
+        let store = tmp("sequencer-send-lands");
+        let e = fresh();
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_cb = std::sync::Arc::clone(&polls);
+        lp::fake::install(Box::new(move |_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "72" })),
+            "register_member" => {
+                lp::fake::advance(60);
+                Ok(json!({
+                    "error": "send_failed: sequencer: the transaction was not accepted"
+                }))
+            }
+            "get_membership" => {
+                let n = polls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(json!({ "registered": false }))
+                } else {
+                    Ok(json!({ "registered": true, "state": "active", "leaf_index": 5 }))
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let args = json!({
+            "config": acct(0xd),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "confirmBudgetSec": 100,
+            "authVerifiers": { "t": { "module": "verifier_module" } },
+        })
+        .to_string();
+        assert_eq!(
+            serve_on(&e, &args).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        let g = granted(&resp);
+        assert_eq!(g.leaf_index, 5);
+        assert_eq!(g.registry, acct(0xd));
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "72");
+        assert!(nullifiers::load_nullifiers(&store).unwrap().contains(&nul));
+        let registers = lp::fake::methods()
+            .into_iter()
+            .filter(|m| m == "register_member")
+            .count();
+        assert_eq!(registers, 1);
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_fast_sequencer_rejection_retries_and_grants_when_retry_succeeds() {
+        let store = tmp("sequencer-fast-retry-ok");
+        let e = fresh();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = std::sync::Arc::clone(&attempts);
+        lp::fake::install(Box::new(move |_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "74" })),
+            "register_member" => {
+                let n = attempts_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(json!({
+                        "error": "send_failed: sequencer: the transaction was not accepted"
+                    }))
+                } else {
+                    Ok(json!({ "leaf_index": 4, "pending": true }))
+                }
+            }
+            "get_membership" => {
+                if attempts_cb.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    Ok(json!({ "registered": true, "state": "active", "leaf_index": 4 }))
+                } else {
+                    Ok(json!({ "registered": false }))
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        let g = granted(&resp);
+        assert_eq!(g.leaf_index, 4);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "74");
+        assert!(nullifiers::load_nullifiers(&store).unwrap().contains(&nul));
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn repeated_fast_sequencer_rejections_release_the_reservation_as_not_submitted() {
+        let store = tmp("sequencer-fast-retry-exhausted");
+        let e = fresh();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = std::sync::Arc::clone(&attempts);
+        lp::fake::install(Box::new(move |_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "75" })),
+            "register_member" => {
+                attempts_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({
+                    "error": "send_failed: sequencer: the transaction was not accepted"
+                }))
+            }
+            "get_membership" => Ok(json!({ "registered": false })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        assert_eq!(resp.status, Status::NotSubmitted);
+        assert!(failure_text(&resp).contains("send_failed: sequencer:"));
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            SEQUENCER_RETRY_BACKOFFS_S.len() + 1
+        );
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "75");
+        assert!(
+            !nullifiers::load_nullifiers(&store).unwrap().contains(&nul),
+            "exhausted fast rejections with confirmed absence must release the nullifier"
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_local_send_error_still_releases_the_reservation() {
+        let store = tmp("local-send-refused");
+        let e = fresh();
+        lp::fake::install(Box::new(|_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "73" })),
+            "register_member" => Ok(json!({
+                "error": "send_failed: would_revert: the transaction reverts when simulated, so it was not sent"
+            })),
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let resp = handle(&e, &vector_request("r1").encode(), Some("peer"));
+        assert_eq!(resp.status, Status::NotSubmitted);
+        assert!(failure_text(&resp).contains("would_revert"));
+        let nul = auth_vector::namespaced_nullifier(&acct(0xd), "t", "73");
+        assert!(
+            !nullifiers::load_nullifiers(&store).unwrap().contains(&nul),
+            "a definite local send failure must still release the nullifier"
+        );
 
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
