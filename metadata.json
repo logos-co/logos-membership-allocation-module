@@ -1,6 +1,6 @@
 {
   "name": "membership_allocation_module",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "RLN membership allocator: serves membership registration requests over libp2p, authenticates them with its built-in auth vectors or a verifier module and registers them through rln_lez_module",
   "author": "Logos",
   "type": "core",
