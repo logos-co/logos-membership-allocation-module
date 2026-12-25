@@ -8,7 +8,7 @@ use membership_allocation_action::{
     self as action, commitment_refusal, Grant, ACTION_KIND, AUTH_DOMAIN, CODEC, COMMITMENT_LEN,
 };
 use paymaster_service::{Configured, Denial, Engine, ExecError, ServeState, Service, Spend};
-use paymaster_wire::canonical_account;
+use paymaster_wire::canonical_registry_account;
 use serde_json::{json, Value};
 
 use crate::lp;
@@ -35,7 +35,7 @@ pub(crate) struct ServerCfg {
 impl ServerCfg {
     fn resolve_registry(&self, requested: Option<&str>) -> Result<(String, u64), String> {
         let registry = match requested.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(r) => canonical_account(r).map_err(|e| format!("registry: {e}"))?,
+            Some(r) => canonical_registry_account(r).map_err(|e| format!("registry: {e}"))?,
             None => self.default_config.clone(),
         };
         match self.registries.get(&registry) {
@@ -53,7 +53,7 @@ fn parse_registries(
     let mut map = HashMap::new();
     let mut order = Vec::new();
     let mut add = |config: &str, cap: u64| -> Result<(), String> {
-        let key = canonical_account(config).map_err(|e| format!("registries: {e}"))?;
+        let key = canonical_registry_account(config).map_err(|e| format!("registries: {e}"))?;
         if map
             .insert(
                 key.clone(),
@@ -206,6 +206,14 @@ impl Service for Membership {
     fn encode_grant(&self, grant: &Grant) -> Vec<u8> {
         grant.encode()
     }
+
+    fn grant_metadata(&self, grant: &Grant) -> Option<Value> {
+        Some(json!({
+            "leaf_index": grant.leaf_index,
+            "tx_hash": grant.tx_hash,
+            "registry": grant.registry,
+        }))
+    }
 }
 
 fn vectors() -> VerifyRegistry {
@@ -229,6 +237,20 @@ static ENGINE: LazyLock<Arc<Engine<Membership>>> = LazyLock::new(|| Arc::new(eng
 
 pub fn serve(state: &mut ServeState, args_json: &str) -> Result<Value, String> {
     ENGINE.serve(state, args_json)
+}
+
+fn status_of(engine: &Engine<Membership>) -> Value {
+    let mut v = engine.status();
+    v["registries"] = v["scopes"].clone();
+    v
+}
+
+pub fn status() -> Value {
+    status_of(&ENGINE)
+}
+
+pub fn stop() -> Result<Value, String> {
+    ENGINE.stop()
 }
 
 fn registered_membership(registry: &str, id_commitment: &[u8]) -> Option<Grant> {
@@ -1333,6 +1355,368 @@ mod tests {
             !nullifiers::load_nullifiers(&store).unwrap().contains(&nul),
             "a definite local send failure must still release the nullifier"
         );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn caip10_registries_and_inbound_scopes_canonicalise_to_raw_hex() {
+        let (d, m, x) = (acct(0xd), acct(0xab), acct(0xb));
+        let m_b58 = "CZ8YUVdk7znjrUmnb5n7kgySk9yRAsQDYmyCxzfSky9t";
+        let d_caip = format!("logos:testnet:{d}");
+        let m_caip = format!("logos:testnet:{m_b58}");
+        let x_caip = format!("logos:mainnet:{x}");
+
+        let (registries, order) = parse_registries(
+            &json!({
+                "registries": [m_caip, { "config": x_caip, "maxRateLimit": 20 }]
+            }),
+            &d_caip,
+            100,
+        )
+        .unwrap();
+        assert_eq!(order, [d.clone(), m.clone(), x.clone()]);
+        let cfg = ServerCfg {
+            default_config: order[0].clone(),
+            registries,
+        };
+        assert_eq!(cfg.resolve_registry(None).unwrap(), (d.clone(), 100));
+        assert_eq!(
+            cfg.resolve_registry(Some(&d_caip)).unwrap(),
+            (d.clone(), 100)
+        );
+        assert_eq!(cfg.resolve_registry(Some(&d)).unwrap(), (d.clone(), 100));
+        assert_eq!(
+            cfg.resolve_registry(Some(&m_caip)).unwrap(),
+            (m.clone(), 100)
+        );
+        assert_eq!(cfg.resolve_registry(Some(m_b58)).unwrap(), (m.clone(), 100));
+        assert_eq!(
+            cfg.resolve_registry(Some(&x_caip)).unwrap(),
+            (x.clone(), 20)
+        );
+        assert_eq!(cfg.resolve_registry(Some(&x)).unwrap(), (x.clone(), 20));
+
+        // Duplicate CAIP-10 and raw hex for the same account must be rejected.
+        let dup =
+            parse_registries(&json!({ "registries": [d.clone()] }), &d_caip, 100).unwrap_err();
+        assert!(dup.contains("listed twice"), "got: {dup}");
+        let dup_rev =
+            parse_registries(&json!({ "registries": [d_caip.clone()] }), &d, 100).unwrap_err();
+        assert!(dup_rev.contains("listed twice"), "got: {dup_rev}");
+
+        // Malformed CAIP-10 is rejected in serve() and resolve_registry().
+        let bad = serve(&json!({ "config": "logos:onlytwo", "advertise": false }).to_string())
+            .unwrap_err();
+        assert!(bad.contains("malformed CAIP-10"), "got: {bad}");
+        let bad_scope = cfg.resolve_registry(Some("logos::deadbeef")).unwrap_err();
+        assert!(bad_scope.contains("invalid CAIP-10"), "got: {bad_scope}");
+
+        // End-to-end serve() + inbound CAIP-10 scope resolution.
+        let store = tmp("caip10-serve");
+        let e = fresh();
+        lp::fake::install(Box::new(|_, method, _| match method {
+            "register_member" => Ok(json!({ "leaf_index": 7 })),
+            "get_membership" => {
+                Ok(json!({ "registered": true, "state": "active", "leaf_index": 7 }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let args = json!({
+            "config": d_caip,
+            "registries": [m_caip],
+            "advertise": false,
+            "consumedNullifiersPath": store,
+        });
+        assert_eq!(
+            serve_on(&e, &args.to_string()).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+        let req = registration("r1", "", Some(m_caip)).encode();
+        let g = granted(&handle(&e, &req, Some(PEER)));
+        assert_eq!(g.leaf_index, 7);
+        assert_eq!(g.registry, m);
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn status_tracks_lifecycle_before_serve_while_serving_after_stop_and_re_serve() {
+        let store = tmp("status-lifecycle");
+        let e = fresh();
+
+        let before = status_of(&e);
+        assert_eq!(before["serving"], false);
+        assert_eq!(before["registries"], json!([]));
+        assert_eq!(before["scopes"], json!([]));
+        assert_eq!(before["authTypes"], json!([]));
+        assert_eq!(before["advertised"], false);
+        assert_eq!(before["counts"]["granted"], 0);
+
+        lp::fake::install(Box::new(|_, method, _| match method {
+            "register_member" => Ok(json!({ "leaf_index": 2 })),
+            "get_membership" => {
+                Ok(json!({ "registered": true, "state": "active", "leaf_index": 2 }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        let args1 = json!({
+            "config": acct(0xd),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "confirmBudgetSec": 45,
+            "maxQueueDepth": 12,
+            "authVerifiers": { "peer-any": {} },
+        });
+        assert_eq!(
+            serve_on(&e, &args1.to_string()).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let serving = status_of(&e);
+        assert_eq!(serving["serving"], true);
+        assert_eq!(serving["registries"], json!([acct(0xd)]));
+        assert_eq!(serving["scopes"], json!([acct(0xd)]));
+        assert_eq!(serving["authTypes"], json!(["peer-any"]));
+        assert_eq!(serving["confirmBudgetSec"], 45);
+        assert_eq!(serving["maxQueueDepth"], 12);
+
+        granted(&handle(
+            &e,
+            &registration("r1", "peer-any", None).encode(),
+            Some(PEER),
+        ));
+        assert_eq!(status_of(&e)["counts"]["granted"], 1);
+
+        let stopped_reply = e.stop().unwrap();
+        assert_eq!(stopped_reply["stopped"], true);
+        assert_eq!(stopped_reply["wasServing"], true);
+
+        let after_stop = status_of(&e);
+        assert_eq!(after_stop["serving"], false);
+        assert_eq!(after_stop["registries"], json!([]));
+        assert_eq!(after_stop["scopes"], json!([]));
+        assert_eq!(after_stop["advertised"], false);
+        assert_eq!(after_stop["counts"]["granted"], 1);
+
+        let args2 = json!({
+            "config": acct(0xe),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+        });
+        assert_eq!(
+            serve_on(&e, &args2.to_string()).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+        let resumed = status_of(&e);
+        assert_eq!(resumed["serving"], true);
+        assert_eq!(resumed["registries"], json!([acct(0xe)]));
+        assert_eq!(resumed["scopes"], json!([acct(0xe)]));
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn stop_clears_serving_stops_advertising_rejects_requests_and_re_serve_resumes() {
+        let store = tmp("stop-resume");
+        let e = fresh();
+        let mut state = ServeState::default();
+        lp::fake::install(Box::new(|_, method, _| match method {
+            "mountProtocol" => Ok(json!(true)),
+            "connectedPeers" => Ok(json!([PEER])),
+            "discoStartAdvertising" | "discoStopAdvertising" => Ok(json!(true)),
+            "register_member" => Ok(json!({ "leaf_index": 6 })),
+            "get_membership" => {
+                Ok(json!({ "registered": true, "state": "active", "leaf_index": 6 }))
+            }
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let args = json!({
+            "config": acct(0xd),
+            "advertise": true,
+            "consumedNullifiersPath": store,
+        });
+        let served = e.serve(&mut state, &args.to_string()).unwrap();
+        assert_eq!(served["mounted"], true);
+        assert_eq!(served["advertised"], true);
+        assert_eq!(status_of(&e)["mounted"], true);
+        assert_eq!(status_of(&e)["advertised"], true);
+        assert!(lp::fake::methods().contains(&"discoStartAdvertising".to_string()));
+
+        let stopped = e.stop().unwrap();
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(stopped["wasServing"], true);
+        assert_eq!(stopped["advertised"], false);
+        assert!(stopped.get("advertiseError").is_none());
+        assert!(lp::fake::methods().contains(&"discoStopAdvertising".to_string()));
+
+        // Calling stop() again is idempotent and reports wasServing: false.
+        let stopped_again = e.stop().unwrap();
+        assert_eq!(stopped_again["stopped"], true);
+        assert_eq!(stopped_again["wasServing"], false);
+
+        // Requests while stopped are refused with code "unconfigured".
+        let refused = handle(&e, &registration("r1", "", None).encode(), Some(PEER));
+        assert_eq!(refused.status, Status::Refused);
+        assert_eq!(refused.code.as_deref(), Some("unconfigured"));
+
+        // Re-calling serve() resumes cleanly.
+        let resumed = e.serve(&mut state, &args.to_string()).unwrap();
+        assert_eq!(resumed["mounted"], true);
+        let g = granted(&handle(
+            &e,
+            &registration("r2", "", None).encode(),
+            Some(PEER),
+        ));
+        assert_eq!(g.leaf_index, 6);
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn external_verifier_with_notify_outcome_receives_granted_and_released_hooks() {
+        let store = tmp("outcome-hooks");
+        let e = fresh();
+        let should_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_cb = std::sync::Arc::clone(&should_fail);
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let outcomes_cb = std::sync::Arc::clone(&outcomes);
+
+        lp::fake::install(Box::new(move |_, method, args| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "oc1" })),
+            auth_vector::OUTCOME_METHOD => {
+                let payload: Value = serde_json::from_str(args[0].as_str().unwrap()).unwrap();
+                outcomes_cb.lock().unwrap().push(payload);
+                Ok(json!({ "ok": true }))
+            }
+            "register_member" => {
+                if fail_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(json!({ "error": "full: registry full" }))
+                } else {
+                    Ok(json!({
+                        "leaf_index": 11,
+                        "tx_result": "{\"tx_hash\":\"0xabcd\"}"
+                    }))
+                }
+            }
+            "get_membership" => {
+                Ok(json!({ "registered": true, "state": "active", "leaf_index": 11 }))
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let args = json!({
+            "config": acct(0xd),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "authVerifiers": {
+                "t": {
+                    "module": "verifier_module",
+                    "notifyOutcome": true,
+                }
+            },
+        });
+        assert_eq!(
+            serve_on(&e, &args.to_string()).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        // 1. Failure (NotSubmitted) notifies verifier with outcome "released".
+        should_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = handle(&e, &vector_request("r-fail").encode(), Some(PEER));
+        assert_eq!(refused.status, Status::NotSubmitted);
+
+        // 2. Success notifies verifier with outcome "granted" + grant metadata.
+        should_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ok = granted(&handle(&e, &vector_request("r-ok").encode(), Some(PEER)));
+        assert_eq!(ok.leaf_index, 11);
+
+        let recorded = outcomes.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0]["outcome"], "released");
+        assert!(recorded[0].get("grant").is_none());
+        assert_eq!(recorded[1]["outcome"], "granted");
+        assert_eq!(
+            recorded[1]["grant"],
+            json!({
+                "leaf_index": 11,
+                "tx_hash": "abcd",
+                "registry": acct(0xd),
+            })
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn multi_use_verdict_allows_max_uses_distinct_commitments_then_refuses() {
+        let store = tmp("multi-use");
+        let e = fresh();
+        let registered = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
+        let registered_cb = std::sync::Arc::clone(&registered);
+        lp::fake::install(Box::new(move |_, method, args| match method {
+            auth_vector::VERIFY_METHOD => {
+                Ok(json!({ "ok": true, "nullifier": "m2", "max_uses": 2 }))
+            }
+            "register_member" => {
+                let idc = args[2].as_str().unwrap().to_string();
+                let mut map = registered_cb.lock().unwrap();
+                let idx = (map.len() as u64) + 1;
+                map.insert(idc, idx);
+                Ok(json!({ "leaf_index": idx }))
+            }
+            "get_membership" => {
+                let idc = args[1].as_str().unwrap();
+                match registered_cb.lock().unwrap().get(idc).copied() {
+                    Some(idx) => {
+                        Ok(json!({ "registered": true, "state": "active", "leaf_index": idx }))
+                    }
+                    None => Ok(json!({ "registered": false })),
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let mut c1 = [0x11; COMMITMENT_LEN];
+        c1[COMMITMENT_LEN - 1] = 0x01;
+        let mut c2 = [0x22; COMMITMENT_LEN];
+        c2[COMMITMENT_LEN - 1] = 0x02;
+        let mut c3 = [0x33; COMMITMENT_LEN];
+        c3[COMMITMENT_LEN - 1] = 0x03;
+
+        let req_with = |id: &str, c: &[u8; COMMITMENT_LEN]| {
+            let mut r = vector_request(id);
+            r.action = action::encode(c, None);
+            r.encode()
+        };
+
+        assert_eq!(
+            granted(&handle(&e, &req_with("r1", &c1), Some(PEER))).leaf_index,
+            1
+        );
+        assert_eq!(
+            granted(&handle(&e, &req_with("r2", &c2), Some(PEER))).leaf_index,
+            2
+        );
+
+        let third = handle(&e, &req_with("r3", &c3), Some(PEER));
+        assert_eq!(third.status, Status::Refused);
+        assert_eq!(third.code.as_deref(), Some("credential_used"));
+        assert_eq!(registered.lock().unwrap().len(), 2);
 
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
