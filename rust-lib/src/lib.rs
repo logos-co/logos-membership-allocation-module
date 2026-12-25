@@ -10,15 +10,19 @@ pub trait MembershipAllocationModule: Send + 'static {
     ///  maxRateLimit?, confirmBudgetSec?, maxQueueDepth?, advertise?, advertiseAddrs?}` → `{mounted:true,
     ///  registries, advertised, serviceId?, serviceData?, advertisedToPeers?,
     ///  advertisePending?, advertiseError?}`.
+    /// `config` and `registries` entries accept raw 64-hex, base58, or CAIP-10
+    /// (`logos:<network>:<hex|base58>`) registry account IDs.
     /// Every registration is paid by the registry module's own payer.
     /// authVerifiers maps each accepted authentication_type to its
-    /// verifier, `{"<type>": {module?, config?}}`. Without `module` the type
+    /// verifier, `{"<type>": {module?, config?, notifyOutcome?}}`. Without `module` the type
     /// is one this module verifies itself, `<scheme>-<authoriser>` over the
     /// schemes eth, lez, logos, keycard, peer and the authorisers allowlist,
     /// any, attestation (keycard only), pow-claim (logos only), and serve
     /// checks its config. With `module`, that module is asked instead (an
     /// auth_vector VERIFY_METHOD implementor; config rides along opaquely
-    /// on every call), for a vector outside that set. No
+    /// on every call), for a vector outside that set. Setting
+    /// `notifyOutcome: true` notifies that external verifier via
+    /// `on_auth_outcome` when a verified request is granted or released. No
     /// authVerifiers = an open allocator. advertise (default true) publishes
     /// the served (registry, type) pairs under the protocol id through
     /// libp2p service discovery; a node without discovery mounted serves
@@ -30,8 +34,19 @@ pub trait MembershipAllocationModule: Send + 'static {
     /// once outbound peers appear. confirmBudgetSec (default 150) is how long
     /// a submitted registration may take to show on chain before the request
     /// is answered unconfirmed; the client waits 350 s for the whole
-    /// exchange, so a much larger budget outlives it.
+    /// exchange, so a much larger budget outlives it. Use `status()` to
+    /// inspect live allocator state and `stop()` to stop serving and
+    /// advertising.
     fn serve(&mut self, args_json: String) -> String;
+    /// Return live allocator status JSON: `{serving, mounted, registries, scopes,
+    /// authTypes, advertised, advertisedToPeers, advertisePending,
+    /// advertiseError?, lastAdvertisedAt?, inFlight, maxQueueDepth,
+    /// confirmBudgetSec, counts}`.
+    fn status(&mut self) -> String;
+    /// Stop serving inbound requests and stop DHT advertisement. Returns
+    /// `{stopped, wasServing, advertised, advertiseError?}` (or `{error}`).
+    /// Calling `serve(...)` again cleanly resumes serving.
+    fn stop(&mut self) -> String;
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
 }
 
@@ -73,6 +88,14 @@ fn reply(r: Result<serde_json::Value, String>) -> String {
 impl MembershipAllocationModule for Allocator {
     fn serve(&mut self, args_json: String) -> String {
         reply(server::serve(&mut self.server, &args_json))
+    }
+
+    fn status(&mut self) -> String {
+        server::status().to_string()
+    }
+
+    fn stop(&mut self) -> String {
+        reply(server::stop())
     }
 
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {
