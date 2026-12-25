@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use auth_vector::VerifyRegistry;
-use auth_vectors::authoriser::{Allowlist, Any, Attestation, PowClaim};
+use auth_vectors::authoriser::{Allowlist, Any, Attestation, PowClaim, Voucher};
 use auth_vectors::scheme::{Eth, Keycard, Lez, Logos, Peer};
 use membership_allocation_action::{
     self as action, commitment_refusal, Grant, ACTION_KIND, AUTH_DOMAIN, CODEC, COMMITMENT_LEN,
@@ -227,6 +227,7 @@ fn vectors() -> VerifyRegistry {
         .authoriser(Any)
         .authoriser(Attestation)
         .authoriser(PowClaim)
+        .authoriser(Voucher)
 }
 
 fn engine() -> Engine<Membership> {
@@ -704,24 +705,151 @@ mod tests {
     const OTHER_PEER: &str = "16Uiu2HAkyiMKmjcAj4FS5jot1jMZB73mnY3wJnSTKZmTBhrFJEaT";
 
     #[test]
-    fn the_built_in_vectors_are_the_twelve_compositions() {
+    fn the_built_in_vectors_are_the_seventeen_compositions() {
         assert_eq!(
             vectors().auth_types(),
             [
                 "eth-allowlist",
                 "eth-any",
+                "eth-voucher",
                 "lez-allowlist",
                 "lez-any",
+                "lez-voucher",
                 "logos-allowlist",
                 "logos-any",
                 "logos-pow-claim",
+                "logos-voucher",
                 "keycard-allowlist",
                 "keycard-any",
                 "keycard-attestation",
+                "keycard-voucher",
                 "peer-allowlist",
                 "peer-any",
+                "peer-voucher",
             ]
         );
+    }
+
+    #[test]
+    fn built_in_peer_voucher_enforces_max_uses_settled_retry_and_revocation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use auth_vectors::authoriser::voucher::{issue_voucher, issuer_pubkey_hex};
+
+        const ISSUER_SK: [u8; 32] = [0x42; 32];
+        const AUDIENCE: &str = "logos:test-voucher";
+        const VID_OK: [u8; 16] = [0x11; 16];
+        const VID_REVOKED: [u8; 16] = [0x22; 16];
+
+        let issuer_pub = issuer_pubkey_hex(&ISSUER_SK).unwrap();
+        let voucher_ok = issue_voucher(&ISSUER_SK, AUDIENCE, VID_OK, 0, 2).unwrap();
+        let voucher_revoked = issue_voucher(&ISSUER_SK, AUDIENCE, VID_REVOKED, 0, 1).unwrap();
+
+        let store = tmp("peer-voucher");
+        let e = fresh();
+        let registered: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let register_calls = Arc::new(AtomicUsize::new(0));
+        let reg_map = Arc::clone(&registered);
+        let reg_cnt = Arc::clone(&register_calls);
+        lp::fake::install(Box::new(move |_, method, args| match method {
+            "register_member" => {
+                let idc_hex = args[2].as_str().unwrap().to_string();
+                let n = reg_cnt.fetch_add(1, Ordering::SeqCst);
+                let leaf = 10 + n as u64;
+                reg_map.lock().unwrap().insert(idc_hex, leaf);
+                Ok(json!({ "leaf_index": leaf }))
+            }
+            "get_membership" => {
+                let idc_hex = args[1].as_str().unwrap();
+                match reg_map.lock().unwrap().get(idc_hex).copied() {
+                    Some(leaf) => Ok(json!({
+                        "registered": true,
+                        "state": "active",
+                        "leaf_index": leaf,
+                    })),
+                    None => Ok(json!({ "registered": false })),
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        }));
+
+        let args = json!({
+            "config": acct(0xd),
+            "advertise": false,
+            "consumedNullifiersPath": store,
+            "authVerifiers": {
+                "peer-voucher": {
+                    "config": {
+                        "issuers": [issuer_pub],
+                        "audience": AUDIENCE,
+                        "revoked": [hex::encode(VID_REVOKED)],
+                    }
+                }
+            },
+        });
+        assert_eq!(
+            serve_on(&e, &args.to_string()).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let voucher_req = |req_id: &str, idc: &[u8; COMMITMENT_LEN], payload: &[u8]| {
+            SponsorRequest {
+                request_id: req_id.into(),
+                authentication_type: b"peer-voucher".to_vec(),
+                authentication_payload: payload.to_vec(),
+                action_kind: ACTION_KIND.into(),
+                action: action::encode(idc, None),
+                scope: None,
+            }
+            .encode()
+        };
+
+        let mut idc1 = commitment();
+        idc1[0] = 1;
+        let mut idc2 = commitment();
+        idc2[0] = 2;
+        let mut idc3 = commitment();
+        idc3[0] = 3;
+
+        let g1 = granted(&handle(
+            &e,
+            &voucher_req("v1", &idc1, &voucher_ok),
+            Some(PEER),
+        ));
+        assert_eq!(g1.leaf_index, 10);
+
+        let g2 = granted(&handle(
+            &e,
+            &voucher_req("v2", &idc2, &voucher_ok),
+            Some(PEER),
+        ));
+        assert_eq!(g2.leaf_index, 11);
+
+        let third = handle(&e, &voucher_req("v3", &idc3, &voucher_ok), Some(PEER));
+        assert_eq!(third.status, Status::Refused);
+        assert_eq!(third.code.as_deref(), Some("credential_used"));
+
+        let retry = granted(&handle(
+            &e,
+            &voucher_req("v1-retry", &idc1, &voucher_ok),
+            Some(PEER),
+        ));
+        assert_eq!(retry.leaf_index, 10);
+        assert_eq!(register_calls.load(Ordering::SeqCst), 2);
+
+        let revoked = handle(&e, &voucher_req("v4", &idc3, &voucher_revoked), Some(PEER));
+        assert_eq!(revoked.status, Status::Refused);
+        assert_eq!(revoked.code.as_deref(), Some("auth_rejected"));
+        assert!(
+            failure_text(&revoked).contains("revoked"),
+            "{}",
+            failure_text(&revoked)
+        );
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
     }
 
     #[test]
