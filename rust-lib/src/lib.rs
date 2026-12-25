@@ -17,8 +17,8 @@ pub trait MembershipAllocationModule: Send + 'static {
     /// verifier, `{"<type>": {module?, config?, notifyOutcome?}}`. Without `module` the type
     /// is one this module verifies itself, `<scheme>-<authoriser>` over the
     /// schemes eth, lez, logos, keycard, peer and the authorisers allowlist,
-    /// any, attestation (keycard only), pow-claim (logos only), and serve
-    /// checks its config. With `module`, that module is asked instead (an
+    /// any, attestation (keycard only), pow-claim (logos only), voucher, and
+    /// serve checks its config. With `module`, that module is asked instead (an
     /// auth_vector VERIFY_METHOD implementor; config rides along opaquely
     /// on every call), for a vector outside that set. Setting
     /// `notifyOutcome: true` notifies that external verifier via
