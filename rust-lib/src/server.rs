@@ -200,7 +200,30 @@ impl Service for Membership {
         job: &Job,
         confirm_budget_s: u64,
     ) -> Result<Grant, ExecError> {
-        register(&job.registry, &reg.commitment, job.rate, confirm_budget_s)
+        register(
+            &job.registry,
+            &reg.commitment,
+            job.rate,
+            confirm_budget_s,
+            &mut |_| {},
+        )
+    }
+
+    fn execute_with_progress(
+        &self,
+        _cfg: &ServerCfg,
+        reg: &Registration,
+        job: &Job,
+        confirm_budget_s: u64,
+        on_submitted: &mut dyn FnMut(&str),
+    ) -> Result<Grant, ExecError> {
+        register(
+            &job.registry,
+            &reg.commitment,
+            job.rate,
+            confirm_budget_s,
+            on_submitted,
+        )
     }
 
     fn encode_grant(&self, grant: &Grant) -> Vec<u8> {
@@ -285,6 +308,7 @@ fn register(
     id_commitment: &[u8],
     rate: u64,
     confirm_budget_s: u64,
+    on_submitted: &mut dyn FnMut(&str),
 ) -> Result<Grant, ExecError> {
     let start = lp::now_s();
     let deadline = start.saturating_add(confirm_budget_s);
@@ -424,6 +448,8 @@ fn register(
             }
         }
     }
+    let tx_hash_hex = hex::encode(&tx_hash_bytes);
+    on_submitted(&tx_hash_hex);
 
     let mut first_poll = true;
     loop {
@@ -438,7 +464,7 @@ fn register(
             if let Some(leaf_index) = confirmed_leaf(&m) {
                 return Ok(Grant {
                     leaf_index,
-                    tx_hash: hex::encode(&tx_hash_bytes),
+                    tx_hash: tx_hash_hex,
                     registry: registry.to_string(),
                 });
             }
@@ -450,8 +476,7 @@ fn register(
                     "register_member send unconfirmed ({why}) and not on chain within {confirm_budget_s}s; it may still land"
                 ),
                 None => format!(
-                    "registration submitted (tx {}) but not on chain within {confirm_budget_s}s; it may still land",
-                    hex::encode(&tx_hash_bytes)
+                    "registration submitted (tx {tx_hash_hex}) but not on chain within {confirm_budget_s}s; it may still land"
                 ),
             }));
         }
@@ -500,6 +525,7 @@ mod tests {
             action_kind: ACTION_KIND.into(),
             action: action::encode(&commitment(), None),
             scope: registry,
+            ..Default::default()
         }
     }
 
@@ -657,6 +683,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}.jobs", p.display()));
         p.to_string_lossy().into_owned()
     }
 
@@ -1336,5 +1363,82 @@ mod tests {
 
         lp::fake::clear();
         let _ = std::fs::remove_file(&store);
+        let _ = std::fs::remove_file(format!("{store}.jobs"));
+    }
+
+    #[test]
+    fn async_submit_reports_submitted_tx_hash_before_chain_confirmation() {
+        let store = tmp("async-tx-progress");
+        let e = fresh();
+        let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<()>();
+        let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<()>();
+        let submitted_tx = std::sync::Mutex::new(Some(submitted_tx));
+        let confirm_rx = std::sync::Mutex::new(Some(confirm_rx));
+        let confirmed = std::sync::atomic::AtomicBool::new(false);
+
+        lp::fake::install_sync(move |_, method, _| match method {
+            auth_vector::VERIFY_METHOD => Ok(json!({ "ok": true, "nullifier": "88" })),
+            "register_member" => Ok(json!({
+                "leaf_index": 11,
+                "tx_result": r#"{"tx_hash":"0xdeadbeef"}"#,
+            })),
+            "get_membership" => {
+                if let Some(tx) = submitted_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = confirm_rx.lock().unwrap().take() {
+                    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if confirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(json!({ "registered": true, "state": "active", "leaf_index": 11 }))
+                } else {
+                    Ok(json!({ "registered": false }))
+                }
+            }
+            "mountProtocol" => Err("refused in test".into()),
+            m => Err(format!("unscripted {m}")),
+        });
+        assert_eq!(
+            serve_on(&e, &vector_serve(&store)).unwrap_err(),
+            "mountProtocol: refused in test"
+        );
+
+        let mut submit_req = vector_request("async-1");
+        submit_req.async_submit = true;
+        let expected_job_id = submit_req.job_id();
+        let accepted = handle(&e, &submit_req.encode(), Some("peer"));
+        assert_eq!(accepted.status, Status::Accepted);
+        assert_eq!(accepted.job_id.as_deref(), Some(expected_job_id.as_str()));
+
+        submitted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let status_req = SponsorRequest {
+            request_id: "poll-1".into(),
+            action_kind: ACTION_KIND.into(),
+            action: submit_req.action.clone(),
+            scope: Some(acct(0xd)),
+            query_job_id: Some(expected_job_id.clone()),
+            ..Default::default()
+        };
+        let in_flight = handle(&e, &status_req.encode(), Some("peer"));
+        assert_eq!(in_flight.status, Status::Accepted);
+        assert_eq!(in_flight.stage.as_deref(), Some("submitted"));
+        assert_eq!(in_flight.tx_hash.as_deref(), Some("deadbeef"));
+
+        confirm_tx.send(()).unwrap();
+        e.wait_idle();
+
+        let done = handle(&e, &status_req.encode(), Some("peer"));
+        let g = granted(&done);
+        assert_eq!(g.leaf_index, 11);
+        assert_eq!(g.tx_hash, "deadbeef");
+        assert_eq!(g.registry, acct(0xd));
+
+        lp::fake::clear();
+        let _ = std::fs::remove_file(&store);
+        let _ = std::fs::remove_file(format!("{store}.jobs"));
     }
 }
